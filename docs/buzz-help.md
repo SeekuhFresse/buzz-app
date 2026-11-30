@@ -115,9 +115,8 @@ if that desktop app is up and running.
 - **Messages.** Hover or right-click a message to react, **Reply**, copy a link,
   forward it, or start a chat about it. On an agent's reply, **View activity**
   shows what it did.
-- **Spotify tracks.** In the Mac desktop app, click a Spotify track link in a
-  message to open it in Spotify. If the app can't open it, Buzz opens the web
-  link. Use ⌘-click to open the web link in your browser.
+- **Spotify tracks.** On macOS, Spotify track links in messages open in the
+  Spotify app when available.
 - **Pins.** **Pin to channel** (**Pin to DM** in a DM) in a message's More
   menu adds it to the pin list, up to 250; the pin button in the header lists
   them. Solo chats have no pins.
