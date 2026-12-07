@@ -1,6 +1,7 @@
 import { createHuddleVoices } from "../huddle/voice";
 import type { RelayData } from "../relay/service";
 import { AcpProcess } from "../agent-harness/acp/process";
+import { forwardRef, lazy, memo } from "react";
 import { GOOSE } from "../../bundled/goose/goose";
 import { fakeSpawn } from "../../bundled/goose/goose-testing";
 import { bundledOwner } from "../../plugins/provenance";
@@ -83,6 +84,7 @@ import { huddleDescription } from "../huddle/lifecycle";
 import type { AgentIdentity } from "./native";
 import {
   type Agent,
+  type AgentAvatarSource,
   type Agents,
   type AgentHandle,
   type AgentSession,
@@ -249,8 +251,9 @@ vi.mock("./relay-removal", async (actual) => ({
 }));
 vi.mock("./agent-share", () => ({ unshare: records.unshare }));
 
-const UNFINISHED =
-  "Echo isn't deleted yet and may still be in some channels. It stays stopped; Delete it again to finish.";
+const unfinishedDelete = (detail?: string) =>
+  `Couldn't finish deleting Echo; it's stopped, but may still appear in some channels.${detail ? ` ${detail}` : ""} Try again.`;
+const UNFINISHED = unfinishedDelete();
 
 type Config = { reply: string };
 /** Turns on a plugin that shows Attention, as the Attention plugin does. */
@@ -276,10 +279,12 @@ async function setup({
     | Pick<NonNullable<AgentType<Config>["sessionControls"]>, "state" | "run">
     | undefined,
   resumes = false,
+  invocationRouting = false,
   supportsGuardedWake = undefined as AgentType<Config>["supportsGuardedWake"],
   /** Settings the type syncs across devices. */
   syncedSettings = undefined as AgentType<Config>["syncedSettings"],
   protection = undefined as true | undefined,
+  protectionUnavailable = undefined as string | undefined,
   retire = undefined as AgentType<Config>["retire"],
   readFile = undefined as AgentType<Config>["readFile"],
   /** How `run` answers, from the first delivery on. */
@@ -375,6 +380,7 @@ async function setup({
   const run =
     vi.fn<(delivery: Delivery<Config>) => void | Promise<void>>(answer);
   const type: AgentType<Config> = {
+    ...(invocationRouting ? { invocationRouting: true } : {}),
     ...(supportsGuardedWake ? { supportsGuardedWake } : {}),
     id: typeId,
     title: "Echo",
@@ -430,6 +436,7 @@ async function setup({
     run,
     ...(voice ? { voice } : {}),
     ...(protection ? { protection } : {}),
+    ...(protectionUnavailable ? { protectionUnavailable } : {}),
     ...(retire ? { retire } : {}),
     ...(readFile ? { readFile } : {}),
     ...(runOnce ? { runOnce } : {}),
@@ -574,6 +581,33 @@ it("creates an agent in the community shown, with its type's defaults, and publi
     "watch/channel",
   ]);
   expect(service.find(bot)).toEqual(agent);
+});
+
+it("creates nothing when the selected community is not the one Create was prepared for", async () => {
+  const { service, native, second, select } = await setup();
+  select(second.origin);
+  await expect(
+    service.create({
+      type: "example/echo",
+      name: "Echo",
+      picture: "https://images.example/face",
+      community: "https://relay.example.test",
+    }),
+  ).rejects.toMatchObject({ name: "CommunityChanged" });
+  expect(native.create).not.toHaveBeenCalled();
+  expect(native.setPicture).not.toHaveBeenCalled();
+  select("https://relay.example.test");
+  await service.create({
+    type: "example/echo",
+    name: "Echo",
+    community: "https://relay.example.test/",
+  });
+  expect(native.create).toHaveBeenCalledWith(
+    "https://relay.example.test",
+    viewer,
+    "example/echo",
+    "Echo",
+  );
 });
 
 it("brings over an identity not already an agent, with its type's defaults and what it adopts, and publishes its profile", async () => {
@@ -3629,40 +3663,123 @@ it("wakes on a reply in a thread it started only by a mention or a watch", async
   ]);
 });
 
-it("publishes an agent's reply in a chat its owner is still starting once the start lands", async () => {
-  const { service, run, emit, native, session } = await setup();
-  await service.create({ type: "example/echo", name: "Echo" });
-  await service.save(bot, { attentionEnabled: true });
-  let land = () => {};
-  const starting = new Promise<void>((resolve) => {
-    land = resolve;
-  });
-  vi.spyOn(session.channelWrites, "starting").mockImplementation((id) =>
-    id === channel ? starting : undefined,
-  );
-  let replied = false;
-  run.mockImplementationOnce(async ({ agent }) => {
-    await agent.publish({ kind: 9, content: "hi", tags: [["h", channel]] });
-    replied = true;
-  });
-  emit({
-    events: [
-      event("m", {
-        tags: [
-          ["h", channel],
-          ["p", bot],
-        ],
-      }),
-    ],
-    channelId: channel,
-  });
-  await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
-  await settle();
-  expect(await published(native, 9)).toEqual([]);
-  land();
-  await vi.waitFor(() => expect(replied).toBe(true));
-  expect(await published(native, 9)).toHaveLength(1);
-});
+it.each([
+  "ordinary",
+  "checked",
+  "withdrawn",
+  "host-refused",
+  "turn-ended",
+  "caller-retires-host",
+] as const)(
+  "keeps %s tool publication guarded across channel startup",
+  async (mode) => {
+    const { service, run, emit, native, session, ctx } = await setup();
+    await service.create({ type: "example/echo", name: "Echo" });
+    await service.save(bot, { attentionEnabled: true });
+    const entered = runnerGate();
+    const starting = runnerGate();
+    const completed = runnerGate<
+      { event: Awaited<ReturnType<BuzzClient["publish"]>> } | { error: unknown }
+    >();
+    let current = true;
+    let hostLive = true;
+    let released = false;
+    const turn = new AbortController();
+    const hostEnded = new Error("Community ended");
+    vi.spyOn(session.channelWrites, "starting").mockImplementation((id) => {
+      if (id !== channel) return undefined;
+      entered.resolve();
+      return starting.promise;
+    });
+    run.mockImplementationOnce(async ({ agent }) => {
+      const client = appClient(agent, {
+        read: vi.fn(),
+        memories: async () => ({ entries: [], partial: false }),
+        signal: turn.signal,
+        check: () => {
+          if (!hostLive) throw hostEnded;
+        },
+      });
+      const message = { kind: 9, content: "hi", tags: [["h", channel]] };
+      try {
+        await callSessionTool(client, { channel }, "example_publish", {}, [
+          {
+            name: "example_publish",
+            description: "Publish a pending message",
+            inputSchema: { type: "object" },
+            call: async (toolClient) => {
+              if (mode === "ordinary") {
+                completed.resolve({ event: await toolClient.publish(message) });
+              } else {
+                assert(
+                  toolClient.publishChecked,
+                  "Checked publication is unsupported",
+                );
+                completed.resolve({
+                  event: await toolClient.publishChecked(message, () => {
+                    if (mode === "caller-retires-host" && released)
+                      hostLive = false;
+                    return current;
+                  }),
+                });
+              }
+              return "published";
+            },
+          },
+        ]);
+      } catch (error) {
+        completed.resolve({ error });
+      }
+    });
+    emit({
+      events: [
+        event("m", {
+          tags: [
+            ["h", channel],
+            ["p", bot],
+          ],
+        }),
+      ],
+      channelId: channel,
+    });
+    try {
+      await Promise.race([
+        entered.promise,
+        completed.promise.then((result) => {
+          throw "error" in result
+            ? result.error
+            : new Error("Published before channel startup completed");
+        }),
+      ]);
+      expect(await published(native, 9)).toEqual([]);
+      if (mode === "withdrawn") current = false;
+      if (mode === "host-refused") hostLive = false;
+      if (mode === "turn-ended") turn.abort(hostEnded);
+      released = true;
+      starting.resolve();
+      const result = await completed.promise;
+      if (mode === "ordinary" || mode === "checked") {
+        expect(result).toMatchObject({ event: { pubkey: bot, content: "hi" } });
+        expect(await published(native, 9)).toEqual([
+          expect.objectContaining({ pubkey: bot, content: "hi" }),
+        ]);
+      } else {
+        expect(result).toEqual({
+          error:
+            mode === "withdrawn"
+              ? expect.objectContaining({
+                  message: "Publication is no longer current",
+                })
+              : hostEnded,
+        });
+        expect(await published(native, 9)).toEqual([]);
+      }
+    } finally {
+      starting.resolve();
+      await ctx.fiber.dispose();
+    }
+  },
+);
 
 it.each(["dm", "huddle"] as const)(
   "retains supported %s reply placement in local evidence",
@@ -3809,7 +3926,20 @@ it("captures runner handoff with a pending publication and a background watch", 
       }),
     );
     await reply;
-    expect(f.activity.reader.work()[0]?.evidence).toBe(handoff);
+    const confirmed = f.activity.reader.work()[0];
+    expect(confirmed?.state).toBe("done");
+    expect(confirmed?.publishing).toBeUndefined();
+    expect(confirmed?.evidence).toMatchObject({
+      lifecycle: { id: handoff?.lifecycle.id, phase: "handoff" },
+      messages: [
+        handoff?.messages[0],
+        { ...handoff?.messages[1], delivery: "published" },
+      ],
+      omitted: handoff?.omitted,
+    });
+    expect(confirmed?.evidence?.lifecycle.revision).toBeGreaterThan(
+      handoff?.lifecycle.revision ?? 0,
+    );
   } finally {
     turn.resolve();
     publication.resolve(event("local-reply"));
@@ -6768,6 +6898,24 @@ describe("an agent in several communities", () => {
     ]);
   });
 
+  it("signs a joined agent in to the community it joined, not its home", async () => {
+    const { service, native, select } = await joined();
+    native.publishProfile.mockClear();
+    await service.ensure(bot);
+    expect(native.publishProfile).toHaveBeenCalledOnce();
+    expect(native.publishProfile.mock.calls[0]?.[0]).toMatchObject({
+      pubkey: bot,
+      relay: "wss://other.example.test",
+    });
+    select("https://relay.example.test");
+    native.publishProfile.mockClear();
+    await service.ensure(bot);
+    expect(native.publishProfile.mock.calls[0]?.[0]).toMatchObject({
+      pubkey: bot,
+      relay: "wss://relay.example.test",
+    });
+  });
+
   describe("with config channels", () => {
     const home = "https://relay.example.test";
     const instructions = (community: string): Subject => ({
@@ -6949,7 +7097,7 @@ describe("an agent in several communities", () => {
       f.connect(true);
       await settle();
       await expect(f.service.remove(bot)).rejects.toThrow(
-        `${UNFINISHED} Its home community isn't connected.`,
+        unfinishedDelete("Its home community isn't connected."),
       );
       expect(c.get(home)?.remove).not.toHaveBeenCalled();
       expect(f.service.memberships(bot)).toHaveLength(2);
@@ -7390,7 +7538,9 @@ describe("an agent in several communities", () => {
       await settle();
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       departed?.();
-      await expect(removing).rejects.toThrow(UNFINISHED);
+      await expect(removing).rejects.toThrow(
+        unfinishedDelete("It is still in relay.example.test."),
+      );
       warn.mockRestore();
       expect(c.get(home)?.remove).not.toHaveBeenCalled();
       expect(f.service.memberships(bot)).toEqual([
@@ -7406,7 +7556,7 @@ describe("an agent in several communities", () => {
       c.get(home)?.remove.mockRejectedValueOnce(new Error("offline"));
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       await expect(f.service.remove(away)).rejects.toThrow(
-        `${UNFINISHED} Its home community isn't connected.`,
+        unfinishedDelete("Its home community isn't connected."),
       );
       warn.mockRestore();
       expect(f.service.memberships(bot)).toHaveLength(1);
@@ -7496,7 +7646,7 @@ describe("an agent in several communities", () => {
     leave("https://other.example.test");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await expect(service.remove(bot)).rejects.toThrow(
-      "Echo isn't deleted yet and may still be in some channels. It stays stopped; Delete it again to finish. It is still in other.example.test.",
+      unfinishedDelete("It is still in other.example.test."),
     );
     warn.mockRestore();
     // It stays here, stopped, so the owner can give up on the other.
@@ -7586,7 +7736,7 @@ describe("an agent in several communities", () => {
     leaveChannels.mockRejectedValueOnce(new Error("offline"));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await expect(service.leave(away)).rejects.toThrow(
-      "Echo hasn't left other.example.test yet",
+      "Couldn't finish removing Echo from other.example.test",
     );
     warn.mockRestore();
     // Shown there, stopped: its plugins stop it, and a turn still working
@@ -8755,6 +8905,49 @@ it("records each timer wake in its activity", async () => {
       events: [{ at: 1_060, text: "check in" }],
     }),
   );
+});
+
+it("runs a weekly Hobart timer once after sleep, then at its next local time", async () => {
+  const utc = (month: number, day: number, hour: number) =>
+    Date.UTC(2027, month - 1, day, hour);
+  // Saturday 27 March 2027, 12:00 AEDT.
+  vi.useFakeTimers({ now: utc(3, 27, 1) });
+  const { service, run } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  await service.save(bot, { attentionEnabled: true });
+  await service.save(bot, {
+    attention: {
+      "watch/weekly": {
+        type: "timer",
+        interest_id: "default",
+        prompt: "weekly review",
+        enabled: true,
+        schedule: {
+          time: "09:00",
+          days: ["sun"],
+          time_zone: "Australia/Hobart",
+        },
+        armed_at: utc(3, 27, 1) / 1000,
+        max_occurrences: null,
+        expires_at: null,
+      },
+    },
+  });
+  // Asleep through Sundays 28 March (AEDT), 4 and 11 April (AEST).
+  vi.setSystemTime(utc(4, 14, 0));
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(run).toHaveBeenCalledTimes(1);
+  // Next: Sunday 18 April, 09:00 AEST.
+  const next = utc(4, 17, 23);
+  expect(service.find(bot)?.timers["watch/weekly"]).toMatchObject({
+    nextDue: next / 1000,
+    used: 1,
+  });
+  vi.setSystemTime(next - 60_000);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(run).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(run).toHaveBeenCalledTimes(2);
 });
 
 it("pauses an interest's timer without changing its enabled setting and resumes overdue work", async () => {
@@ -10319,7 +10512,7 @@ it("deletes nothing outside the agent's community, and leaves it stopped for Del
   await service.create({ type: "example/echo", name: "Echo" });
   connect(false);
   await expect(service.remove(bot)).rejects.toThrow(
-    `${UNFINISHED} Its community isn't connected.`,
+    unfinishedDelete("Its community isn't connected."),
   );
   expect(native.remove).not.toHaveBeenCalled();
   connect(true);
@@ -11874,6 +12067,30 @@ describe("a turn closing or reloading the app stopped", () => {
       "watch",
       "mention",
     ]);
+    // Delivery eligibility tracks whether this copy actually runs the agent.
+    expect(app.ctx.agents.canDeliverMention?.(bot)).toBe(true);
+    expect(app.ctx.agents.canDeliverMention?.("f".repeat(64))).toBe(false);
+  });
+
+  it("reports canDeliverMention false for a local agent whose type has no runner", async () => {
+    const noRunner = {
+      ...echo,
+      pubkey: sibling,
+      name: "Other",
+      type: "other/missing",
+    };
+    const app = await setup({ identities: [echo, noRunner] });
+    try {
+      expect(app.service.snapshot().running.map((a) => a.pubkey)).toEqual(
+        expect.arrayContaining([echo.pubkey, noRunner.pubkey]),
+      );
+      await vi.waitFor(() =>
+        expect(app.ctx.agents.canDeliverMention?.(echo.pubkey)).toBe(true),
+      );
+      expect(app.ctx.agents.canDeliverMention?.(noRunner.pubkey)).toBe(false);
+    } finally {
+      await app.ctx.fiber.dispose();
+    }
   });
 
   it.each([false, true])(
@@ -15997,7 +16214,7 @@ it("says a hosted agent wasn't archived when its community advertises no archive
   archives.unavailable = true;
   remote.remove.mockRejectedValueOnce(new Error("provider down"));
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky wasn't deleted: its provider couldn't remove it: provider down. It may still be running. This community advertises no archive authority, so it wasn't archived. Delete it again, or remove it from Buzz anyway.",
+    "Couldn't delete Sky: provider down. It may still be running. Try deleting it again, or remove it from Buzz anyway.",
   );
   expect(archives.request).not.toHaveBeenCalled();
   expect(service.find(hostedKey)?.place).toBe("hosted");
@@ -16012,7 +16229,7 @@ it("stops a hosted agent's Delete when its profile names no owner, saying why", 
   await service.create({ type: "example/cloud", name: "Sky" });
   archives.request.mockRejectedValueOnce(new UnattestedProfile());
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky wasn't deleted: this community archives it only when its profile names you as its owner, and only its provider can publish that profile.",
+    "Couldn't delete Sky because this community can't verify that you own it. Ask a community admin to remove it.",
   );
   expect(remote.remove).not.toHaveBeenCalled();
   expect(service.find(hostedKey)?.place).toBe("hosted");
@@ -16029,7 +16246,7 @@ it("deletes an unfinished setup with no profile without archiving it, but not on
   // A profile that names no owner still needs its archive.
   archives.request.mockRejectedValueOnce(new UnattestedProfile(false));
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky wasn't deleted: this community archives it only when its profile names you as its owner",
+    "Couldn't delete Sky because this community can't verify that you own it. Ask a community admin to remove it.",
   );
   expect(remote.remove).not.toHaveBeenCalled();
   // With no profile at all there is nothing of it to archive.
@@ -16040,7 +16257,7 @@ it("deletes an unfinished setup with no profile without archiving it, but not on
   remote.remove.mockRejectedValueOnce(new Error("provider down"));
   await expect(service.remove(hostedKey)).rejects.toThrow(
     new Error(
-      "Sky wasn't deleted: its provider couldn't remove it: provider down. Delete it again, or remove it from Buzz anyway.",
+      "Couldn't delete Sky: provider down. Try deleting it again, or remove it from Buzz anyway.",
     ),
   );
   steps.length = 0;
@@ -16056,7 +16273,7 @@ it("never skips the archive of a finished hosted agent with no profile", async (
   await service.create({ type: "example/cloud", name: "Sky" });
   archives.request.mockRejectedValueOnce(new UnattestedProfile(true));
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky wasn't deleted: this community archives it only when its profile names you as its owner",
+    "Couldn't delete Sky because this community can't verify that you own it. Ask a community admin to remove it.",
   );
   expect(remote.remove).not.toHaveBeenCalled();
   expect(service.find(hostedKey)?.place).toBe("hosted");
@@ -16070,7 +16287,7 @@ it("deletes a hosted agent from its provider, then from its community", async ()
   // An archive not confirmed stops it before its provider removes anything.
   archives.request.mockRejectedValueOnce(new Error("refused"));
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky wasn't deleted: Buzz couldn't archive it in this community. Delete it again.",
+    "Couldn't delete Sky from this community. Try again.",
   );
   expect(remote.remove).not.toHaveBeenCalled();
   expect(service.find(hostedKey)?.place).toBe("hosted");
@@ -16078,7 +16295,7 @@ it("deletes a hosted agent from its provider, then from its community", async ()
   steps.length = 0;
   remote.remove.mockRejectedValueOnce(new Error("provider down"));
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky is archived and hidden, but its provider couldn't remove it: provider down. It may still be running. Delete it again, or remove it from Buzz anyway.",
+    "Sky was hidden in this community, but couldn't be shut down: provider down. It may still be running. Try deleting it again, or remove it from Buzz anyway.",
   );
   expect(steps).toEqual(["archive"]);
   expect(archives.request).toHaveBeenLastCalledWith(
@@ -16145,7 +16362,7 @@ it("removes a hosted agent from Buzz anyway once its provider can't, with the pr
     new Error("Agent not found in this Builderlab account."),
   );
   const failure =
-    "Sky is archived and hidden, but its provider couldn't remove it: Agent not found in this Builderlab account. It may still be running. Delete it again, or remove it from Buzz anyway.";
+    "Sky was hidden in this community, but couldn't be shut down: Agent not found in this Builderlab account. It may still be running. Try deleting it again, or remove it from Buzz anyway.";
   await expect(service.remove(hostedKey)).rejects.toThrow(failure);
   expect(service.find(hostedKey)?.strandedError).toBe(failure);
   // A step that fails keeps it listed, to try again.
@@ -16205,7 +16422,7 @@ it("offers no Remove from Buzz anyway when its community disconnects while its p
   connect(false);
   await expect(removing).rejects.toThrow(
     new Error(
-      "Sky is archived and hidden, but its provider couldn't remove it: aborted. It may still be running. Delete it again.",
+      "Sky was hidden in this community, but couldn't be shut down: aborted. It may still be running. Try deleting it again.",
     ),
   );
   connect(true);
@@ -16258,7 +16475,7 @@ it("offers no Remove from Buzz anyway when a hosted agent's archive fails", asyn
   archives.refresh.mockRejectedValueOnce(new Error("offline"));
   archives.request.mockRejectedValueOnce(new Error("refused"));
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky wasn't deleted: Buzz couldn't archive it in this community. Delete it again.",
+    "Couldn't delete Sky from this community. Try again.",
   );
   expect(service.find(hostedKey)?.strandedError).toBeUndefined();
   await expect(service.removeFromBuzz(hostedKey)).rejects.toThrow(
@@ -16283,7 +16500,7 @@ it("removes an unfinished setup whose provider isn't installed from Buzz, withou
     unfinished: true,
   });
   await expect(service.remove(hostedKey)).rejects.toThrow(
-    "Sky is archived and hidden, but its provider couldn't remove it: it isn't installed in this app. Delete it again, or remove it from Buzz anyway.",
+    "Sky was hidden in this community, but couldn't be deleted remotely: its plugin isn't installed in this app. Try deleting it again, or remove it from Buzz anyway.",
   );
   await service.removeFromBuzz(hostedKey);
   expect(service.find(hostedKey)).toBeUndefined();
@@ -16673,6 +16890,72 @@ it("adds a plugin's tab to every agent's settings until the plugin goes", async 
   expect(service.addedTabs()).toEqual([]);
 });
 
+it("lists plugins' avatar sources in key order while each plugin is on", async () => {
+  const { service, ctx } = await setup();
+  const owner = (id: string) =>
+    ctx.extend({ pluginOwner: Object.freeze({ id, revision: "bundled" }) });
+  const source = {
+    id: "faces",
+    title: "Faces",
+    icon: null,
+    image: async () => "",
+    component: () => null,
+  };
+  const listener = vi.fn();
+  service.subscribe(listener);
+  const later = owner("buzz.zeta").plugin({
+    inject: ["agents"],
+    apply: (plugin: Context) => plugin.agents.registerAvatarSource(source),
+  });
+  const earlier = owner("buzz.alpha").plugin({
+    inject: ["agents"],
+    apply: (plugin: Context) => plugin.agents.registerAvatarSource(source),
+  });
+  await Promise.all([later, earlier]);
+  // Activation order never moves a tab.
+  expect(service.avatarSources().map(({ key }) => key)).toEqual([
+    "buzz.alpha/faces",
+    "buzz.zeta/faces",
+  ]);
+  expect(listener).toHaveBeenCalled();
+  const stable = service.avatarSources();
+  expect(service.avatarSources()).toBe(stable);
+  for (const bad of [
+    { ...source, id: "Not An Id" },
+    { ...source, id: "x".repeat(65) },
+    { ...source, title: " " },
+    { ...source, title: "x".repeat(65) },
+    { ...source, component: undefined as never },
+    { ...source, component: {} as never },
+    { ...source, image: undefined as never },
+    { ...source, image: "data:image/png;base64,AA" as never },
+    { ...source, id: ["faces"] as never },
+  ])
+    expect(() => owner("buzz.other").agents.registerAvatarSource(bad)).toThrow(
+      /Avatar sources need/,
+    );
+  await earlier.dispose();
+  expect(service.avatarSources().map(({ key }) => key)).toEqual([
+    "buzz.zeta/faces",
+  ]);
+  await later.dispose();
+  expect(service.avatarSources()).toEqual([]);
+  // Any ComponentType is admitted, as the public type says.
+  const wrapped: [string, AgentAvatarSource["component"]][] = [
+    ["memo", memo(() => null)],
+    ["forward", forwardRef(() => null)],
+    ["lazy", lazy(async () => ({ default: () => null }))],
+  ];
+  for (const [id, component] of wrapped)
+    expect(() =>
+      owner("buzz.wrapped").agents.registerAvatarSource({
+        ...source,
+        id,
+        component,
+      }),
+    ).not.toThrow();
+});
+
 it("renders a tab's views again when its `when` may answer differently", async () => {
   const { service, ctx } = await setup();
   const owner = ctx.extend({
@@ -17047,6 +17330,232 @@ it("keeps signed task requests retryable without starting an incompatible adapte
       event: { id: ordinary.id },
     });
   } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("attributes accepted work to the exact invocation across sibling tasks, follow-ups and wakes", async () => {
+  const owner = keypair();
+  const f = await setup({
+    identities: [{ ...echo, owner: owner.pubkey }],
+    invocationRouting: true,
+    supportsGuardedWake: true,
+  });
+  const root = message(owner, channel, "Discussion", nowSeconds()).id;
+  const hold = runnerGate();
+  const firstHandle = runnerGate<AgentHandle>();
+  const ancestry = (parent: string) => [
+    ["e", root, "", "root"],
+    ["e", parent, "", "reply"],
+  ];
+  const request = (text: string, parent: string, startTask = false) =>
+    eventDto(
+      message(owner, channel, text, nowSeconds(), [
+        ...ancestry(parent),
+        ["p", bot],
+        ...(startTask ? [["buzz:invocation-intent", "1", bot]] : []),
+      ]),
+    );
+  const first = request("First task", root, true);
+  const sibling = request("Sibling task", root, true);
+  const followUp = request("Follow-up", first.id);
+  const taskReply = eventDto(
+    message(owner, channel, "Task message", nowSeconds(), ancestry(first.id)),
+  );
+  const nestedReply = eventDto(
+    message(
+      owner,
+      channel,
+      "Nested task message",
+      nowSeconds(),
+      ancestry(taskReply.id),
+    ),
+  );
+  const siblingReply = eventDto(
+    message(
+      owner,
+      channel,
+      "Sibling message",
+      nowSeconds(),
+      ancestry(sibling.id),
+    ),
+  );
+  f.native.query.mockImplementation(async (_agent, filters) =>
+    [taskReply, nestedReply, siblingReply, sibling].filter((event) =>
+      filters.some(
+        (filter) =>
+          "ids" in filter &&
+          Array.isArray(filter.ids) &&
+          filter.ids.includes(event.id),
+      ),
+    ),
+  );
+  const send = (event: RelayEvent) =>
+    f.emit({ channelId: channel, events: [event] });
+  const work = (event: RelayEvent) =>
+    f.activity.reader.work().find((row) => row.messageId === event.id);
+  const visible = (row: LocalWork | undefined) =>
+    row?.evidence?.messages.map(({ text }) => text);
+  try {
+    const snapshot = f.communities.snapshot.bind(f.communities);
+    vi.spyOn(f.communities, "snapshot").mockImplementation(() => ({
+      ...snapshot(),
+      viewer: owner.pubkey,
+    }));
+    f.signIn(owner.pubkey);
+    f.confirm(channel, [owner.pubkey, bot]);
+    await f.ctx
+      .extend({ pluginOwner: { id: "tasks", revision: "one" } })
+      .plugin((plugin) =>
+        plugin.agents.registerSessionRouter({
+          id: "tasks",
+          ready: async () => {},
+          matches: ({ source }) => source.channelId === channel,
+          invocationIntent: () => true,
+          route: async ({ invocationId, savedRoute }) =>
+            savedRoute ??
+            (invocationId === first.id || invocationId === sibling.id
+              ? { root, parent: invocationId }
+              : invocationId === followUp.id
+                ? { root, parent: first.id }
+                : undefined),
+          prepare: async () => undefined,
+        }),
+      )
+      .await();
+    f.run.mockImplementation(async (delivery) => {
+      const { trigger, agent, acknowledged, routeConversation } = delivery;
+      if (trigger.type !== "mention" && trigger.type !== "plugin") return;
+      const sourceRoot = trigger.type === "mention" ? root : trigger.root;
+      if (!sourceRoot) throw new Error("Expected a rooted wake");
+      const source = { channelId: channel, root: sourceRoot };
+      const route = await routeConversation?.({ source, conversation: source });
+      if (!delivery.current()) return;
+      delivery.accepted?.();
+      acknowledged?.();
+      if (trigger.type === "mention" && trigger.event.id === first.id) {
+        firstHandle.resolve(agent);
+        delivery.workingUntil(hold.promise);
+        const client = appClient(agent, {
+          read: vi.fn(),
+          memories: async () => ({ entries: [], partial: false }),
+        });
+        const context = { channel, root: first.id, sourceRoot: root };
+        await callTool(client, context, "reply_in_subthread", {
+          parent: nestedReply.id,
+          text: "Reply under a task descendant",
+          audience: "everyone",
+        });
+        await callTool(client, context, "reply_in_subthread", {
+          parent: siblingReply.id,
+          text: "Reply under a sibling task",
+          audience: "everyone",
+        });
+      }
+      await agent.publish({
+        kind: 9,
+        content: "Task reply",
+        tags: [["h", channel], ...ancestry(route?.parent ?? root)],
+      });
+    });
+    await vi.waitFor(() =>
+      expect(
+        f.service.snapshot().running.map((agent) => agent.pubkey),
+      ).toContain(bot),
+    );
+    send(first);
+    await vi.waitFor(() =>
+      expect(work(first)).toMatchObject({
+        state: "working",
+        threadRootId: first.id,
+        sourceRootId: first.id,
+        evidence: { lifecycle: { phase: "wake" } },
+      }),
+    );
+    hold.resolve();
+    await vi.waitFor(() => expect(work(first)?.state).toBe("done"));
+    expect(visible(work(first))).toEqual([
+      "First task",
+      "Reply under a task descendant",
+      "Task reply",
+    ]);
+
+    send(sibling);
+    await vi.waitFor(() =>
+      expect(work(sibling)).toMatchObject({
+        state: "done",
+        sourceRootId: sibling.id,
+      }),
+    );
+    expect(visible(work(sibling))).toEqual(["Sibling task", "Task reply"]);
+
+    const beforeLate = work(first)?.evidence;
+    if (!beforeLate) throw new Error("Expected captured handoff evidence");
+    const lateClient = appClient(await firstHandle.promise, {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+    });
+    await callTool(
+      lateClient,
+      { channel, root: first.id, sourceRoot: root },
+      "reply_in_subthread",
+      {
+        parent: nestedReply.id,
+        text: "Late background result",
+        audience: "everyone",
+      },
+    );
+    expect(work(first)).toMatchObject({
+      state: "done",
+      evidence: {
+        lifecycle: { id: beforeLate.lifecycle.id, phase: "handoff" },
+        messages: [
+          ...beforeLate.messages,
+          expect.objectContaining({
+            text: "Late background result",
+            delivery: "published",
+          }),
+        ],
+      },
+    });
+    expect(work(first)?.evidence?.lifecycle.revision).toBeGreaterThan(
+      beforeLate.lifecycle.revision,
+    );
+    expect(visible(work(sibling))).toEqual(["Sibling task", "Task reply"]);
+
+    send(followUp);
+    await vi.waitFor(() =>
+      expect(work(followUp)).toMatchObject({
+        state: "done",
+        sourceRootId: first.id,
+      }),
+    );
+    expect(visible(work(followUp))).toEqual([
+      "First task",
+      "Reply under a task descendant",
+      "Task reply",
+      "Late background result",
+      "Follow-up",
+      "Task reply",
+    ]);
+
+    await expect(
+      f.plugin.agents.wake(
+        bot,
+        { channel, root: first.id, text: "Guarded wake" },
+        { current: () => true },
+      ),
+    ).resolves.toEqual({ status: "delivered" });
+    const wake = () =>
+      f.activity.reader
+        .work()
+        .find((row) => row.requestText === "Guarded wake");
+    await vi.waitFor(() =>
+      expect(wake()).toMatchObject({ state: "done", sourceRootId: first.id }),
+    );
+    expect(visible(wake())?.slice(-2)).toEqual(["Guarded wake", "Task reply"]);
+  } finally {
+    hold.resolve();
     await f.ctx.fiber.dispose();
   }
 });
@@ -18416,6 +18925,186 @@ it("binds run-only placement to the owner, community and just-created confirmed 
   }
 });
 
+it("lets a local agent find filing while keeping workspace assignments off the wire", async () => {
+  const f = await setup();
+  const authority = "f".repeat(64);
+  const workspace = { id: "work", name: "Work" };
+  const filed = [
+    channel,
+    "public",
+    "private",
+    "dm",
+    "other-dm",
+    "regional",
+    "left",
+    "archived",
+    "unlisted",
+    "forged",
+  ];
+  const metadata = (id: string, type: string, ...flags: string[][]) =>
+    event(`meta-${id}`, {
+      kind: 39000,
+      pubkey: authority,
+      tags: [["d", id], ["name", id], ["t", type], ...flags],
+    });
+  const discovery = [
+    metadata(channel, "stream", ["private"], ["t", "buzz.solo"]),
+    {
+      ...metadata("public", "stream", ["public"]),
+      content: JSON.stringify({ name: "Public display name" }),
+    },
+    metadata("private", "stream", ["private"]),
+    metadata("dm", "dm", ["private"]),
+    metadata("other-dm", "dm", ["private"]),
+    metadata(
+      "regional",
+      "stream",
+      ["private"],
+      ["t", "buzz.solo"],
+      ["t", "buzz.region:example:work"],
+    ),
+    metadata("left", "stream", ["private"]),
+    metadata("archived", "forum", ["public"], ["archived"]),
+    metadata("unlisted", "stream", ["public"], ["unlisted"]),
+    { ...metadata("forged", "stream", ["public"]), pubkey: other },
+  ];
+  const members = new Set([channel, "dm", "regional", "left"]);
+  f.native.query.mockImplementation(async (_agent, filters) =>
+    filters.flatMap((raw) => {
+      const filter = raw as ReadFilter;
+      const rows = filter.kinds?.includes(39000) ? discovery : [];
+      const rosters = filter.kinds?.includes(39002)
+        ? [...members].map((id) =>
+            event(`roster-${id}`, {
+              kind: 39002,
+              pubkey: authority,
+              tags: [
+                ["d", id],
+                ["p", bot],
+                ...(id === "left" ? [] : [["p", viewer]]),
+              ],
+            }),
+          )
+        : [];
+      return [...rows, ...rosters].filter(
+        (row) =>
+          filter["#d"] === undefined ||
+          filter["#d"].includes(row.tags[0]?.[1] ?? ""),
+      );
+    }),
+  );
+  Object.assign(f.session, {
+    relayAuthor: authority,
+    snapshotRead: async () => {
+      throw new Error("Conversation lookup must read as the agent");
+    },
+    sidebarPreferences: {
+      refresh: async () => {},
+      writable: true,
+      snapshot: () => ({
+        status: "ready",
+        data: {
+          sections: [workspace],
+          assignments: Object.fromEntries(
+            filed.map((id) => [id, workspace.id]),
+          ),
+        },
+      }),
+    },
+  });
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  const handle = await handleOf(f.run, f.emit);
+  const client = appClient(handle, {
+    read: async () => new Uint8Array(),
+    memories: async () => ({ entries: [], partial: false }),
+  });
+  const call = async (
+    tool: "conversation_workspace" | "workspace_conversations",
+    args: Record<string, unknown>,
+  ) => {
+    const response = await callTool(client, { channel }, tool, args);
+    if (typeof response !== "string")
+      throw new Error("Expected a JSON response");
+    return JSON.parse(response);
+  };
+  const inventory = async (include_archived = false) =>
+    call("workspace_conversations", {
+      workspace: workspace.id,
+      include_archived,
+    });
+  try {
+    expect(await call("conversation_workspace", {})).toEqual(workspace);
+    expect(
+      await call("conversation_workspace", { channel: "unlisted" }),
+    ).toEqual(workspace);
+    expect(
+      await call("conversation_workspace", { channel: "other-dm" }),
+    ).toBeNull();
+    expect(
+      await call("conversation_workspace", { channel: "private" }),
+    ).toBeNull();
+
+    for (const hidden of ["regional", "left"])
+      expect(
+        await call("conversation_workspace", { channel: hidden }),
+      ).toBeNull();
+
+    f.native.query.mockClear();
+    expect(await inventory()).toEqual({
+      workspace,
+      complete: true,
+      conversations: [
+        {
+          id: channel,
+          name: channel,
+          type: "solo",
+          archived: false,
+          url: `buzz://channel/${channel}`,
+        },
+        {
+          id: "public",
+          name: "Public display name",
+          type: "stream",
+          archived: false,
+          url: "buzz://channel/public",
+        },
+        {
+          id: "dm",
+          name: "dm",
+          type: "dm",
+          archived: false,
+          url: "buzz://channel/dm",
+        },
+      ],
+    });
+    for (const [agent, filters] of f.native.query.mock.calls) {
+      expect(agent.pubkey).toBe(bot);
+      expect(JSON.stringify(filters)).not.toContain('"#d"');
+      expect(JSON.stringify(filters)).not.toContain(workspace.id);
+    }
+    expect((await inventory(true)).conversations).toContainEqual(
+      expect.objectContaining({ id: "archived", archived: true }),
+    );
+
+    members.add("private");
+    expect(
+      await call("conversation_workspace", { channel: "private" }),
+    ).toEqual(workspace);
+    expect((await inventory()).conversations).toContainEqual(
+      expect.objectContaining({ id: "private" }),
+    );
+    members.delete("private");
+    expect(
+      await call("conversation_workspace", { channel: "private" }),
+    ).toBeNull();
+    expect((await inventory()).conversations).not.toContainEqual(
+      expect.objectContaining({ id: "private" }),
+    );
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
 /** A session with workspace `work` and relay state for conversation `chat`. */
 function workspaceSession(
   f: Awaited<ReturnType<typeof setup>>,
@@ -19615,6 +20304,7 @@ it.each(
       throw new Error("Expected conversation delivery");
     expect(trigger.text).toContain("Be brief.");
     expect(trigger.text).toContain("spent: true");
+    expect(trigger.text.match(/<attention>/g) ?? []).toHaveLength(1);
     expect(trigger.text).not.toContain("no default destination");
     expect(activity.reader.work()[0]).toMatchObject({
       agent: bot,
@@ -24763,6 +25453,39 @@ it("fails a protected delivery before calling a runtime that has no protection i
     expect(f.activity.reader.work()[0]).toMatchObject({
       state: "error",
       error: expect.stringContaining("does not support"),
+    }),
+  );
+  expect(f.run).not.toHaveBeenCalled();
+});
+
+it("fails a protected delivery with the type's reason when it has no protection integration", async () => {
+  const identities: AgentIdentity[] = [];
+  const reason = "This type can't enforce protection policies yet.";
+  const f = await setup({ identities, protectionUnavailable: reason });
+  await f.service.create({ type: "example/echo", name: "Worker" });
+  const identity = identities[0];
+  if (!identity) throw new Error("Expected native identity");
+  identities[0] = {
+    ...identity,
+    protection: { provider: "example", policy: {} },
+    protectionRevision: 1,
+  };
+  await f.service.refresh();
+  f.emit({
+    events: [
+      event("protected-reason", {
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ],
+    channelId: channel,
+  });
+  await vi.waitFor(() =>
+    expect(f.activity.reader.work()[0]).toMatchObject({
+      state: "error",
+      error: expect.stringContaining(reason),
     }),
   );
   expect(f.run).not.toHaveBeenCalled();
